@@ -8,6 +8,7 @@ use zjstatus::{
     config::{self, ModuleConfig, UpdateEventMask, ZellijState},
     frames, pipe,
     widgets::{
+        attention::AttentionWidget,
         command::{CommandResult, CommandWidget},
         datetime::DateTimeWidget,
         mode::ModeWidget,
@@ -27,6 +28,7 @@ const REFRESH_INTERVAL_SECONDS: f64 = 1.0;
 struct State {
     pending_events: Vec<Event>,
     got_permissions: bool,
+    attention_enabled: bool,
     state: ZellijState,
     userspace_configuration: BTreeMap<String, String>,
     module_config: config::ModuleConfig,
@@ -89,7 +91,14 @@ impl ZellijPlugin for State {
                 return;
             }
         };
+        self.attention_enabled = self.module_config.contains_widget("attention");
         self.widget_map = register_widgets(&configuration);
+        if self.attention_enabled {
+            self.widget_map.insert(
+                "attention".to_owned(),
+                Arc::new(AttentionWidget::new(&configuration)),
+            );
+        }
         self.focus_cwd_commands =
             zjstatus::widgets::command::focus_cwd_command_names(&configuration);
         self.userspace_configuration = configuration;
@@ -109,6 +118,7 @@ impl ZellijPlugin for State {
             start_time: Local::now(),
             cache_mask: 0,
             incoming_notification: None,
+            attention_count: 0,
             focused_pane_id: None,
             focused_pane_cwd: None,
         };
@@ -133,6 +143,7 @@ impl ZellijPlugin for State {
                     should_render = pipe::parse_protocol(&mut self.state, &input);
                 }
             }
+            PipeSource::PromptRequest { .. } => {}
         }
 
         should_render
@@ -140,7 +151,9 @@ impl ZellijPlugin for State {
 
     #[tracing::instrument(skip_all, fields(event_type))]
     fn update(&mut self, event: Event) -> bool {
-        if let Event::PermissionRequestResult(PermissionStatus::Granted) = event {
+        if !self.got_permissions
+            && let Event::PermissionRequestResult(PermissionStatus::Granted) = event
+        {
             self.got_permissions = true;
 
             while !self.pending_events.is_empty() {
@@ -149,9 +162,17 @@ impl ZellijPlugin for State {
 
                 self.handle_event(ev.unwrap());
             }
+
+            // Zellij sends a cached snapshot on subscribe. Do not replay snapshots LIFO.
+            if self.attention_enabled {
+                subscribe(&[EventType::GlobalAttentionUpdate]);
+            }
         }
 
         if !self.got_permissions {
+            if matches!(event, Event::GlobalAttentionUpdate(_)) {
+                return false;
+            }
             tracing::debug!("caching event");
             self.pending_events.push(event);
 
@@ -377,6 +398,22 @@ impl State {
 
                 should_render = true;
             }
+            Event::GlobalAttentionUpdate(global) if self.attention_enabled => {
+                tracing::Span::current().record("event_type", "Event::GlobalAttentionUpdate");
+
+                // Match the native Inbox's counted_items without collecting item references.
+                let count = if global.attention_disabled {
+                    0
+                } else {
+                    global.items.iter().filter(|item| item.is_counted()).count()
+                };
+                if count != self.state.attention_count {
+                    self.state.attention_count = count;
+                    self.module_config.invalidate_widget("attention");
+                    self.state.cache_mask = 0;
+                    should_render = true;
+                }
+            }
             Event::Timer(_) => {
                 tracing::Span::current().record("event_type", "Event::Timer");
                 set_timeout(REFRESH_INTERVAL_SECONDS);
@@ -425,6 +462,76 @@ fn register_widgets(configuration: &BTreeMap<String, String>) -> BTreeMap<String
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn attention_snapshot_updates_and_clears_the_default_badge() {
+        use AttentionStatus::{Done, Failed, Idle, NeedsYou, NewOutput, Quiet, Working};
+
+        let config = BTreeMap::from([("format_left".to_owned(), "{attention}".to_owned())]);
+        let widget_map = BTreeMap::from([(
+            "attention".to_owned(),
+            Arc::new(AttentionWidget::new(&config)) as Arc<dyn Widget>,
+        )]);
+        let mut plugin = State {
+            attention_enabled: true,
+            module_config: ModuleConfig::new(&config).unwrap(),
+            widget_map,
+            state: ZellijState {
+                cols: 7,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let entries = [
+            (NeedsYou, None),
+            (Failed, None),
+            (Done, None),
+            (Working, None),
+            (Idle, None),
+            (Quiet, None),
+            (NewOutput, None),
+            (NeedsYou, Some(MuteScope::Pane)),
+        ];
+        let mut session = SessionAttention::default();
+        for (id, (status, muted)) in entries.into_iter().enumerate() {
+            let attention = PaneAttention {
+                status,
+                muted,
+                ..Default::default()
+            };
+            session.counts.add(&attention);
+            session.items.push(AttentionItem {
+                pane_id: PaneId::Terminal(id as u32),
+                tab_id: 0,
+                tab_name: String::new(),
+                pane_title: String::new(),
+                attention,
+            });
+        }
+        let snapshot = GlobalAttention::build("local", vec![("local".to_owned(), session)]);
+        let event = Event::GlobalAttentionUpdate(snapshot.clone());
+        let render = |plugin: &mut State| {
+            plugin
+                .module_config
+                .render_bar(plugin.state.clone(), plugin.widget_map.clone())
+        };
+
+        // Avoid the host subscription here; only attention events enter the update path.
+        assert!(!plugin.update(event.clone()));
+        assert!(plugin.pending_events.is_empty());
+        assert_eq!(render(&mut plugin), "       ");
+        plugin.got_permissions = true;
+        assert!(plugin.update(event.clone()));
+        assert_eq!(render(&mut plugin), "Inbox 4");
+        assert!(!plugin.update(event));
+
+        // The disabled flag must hide the badge regardless of the snapshot's items.
+        assert!(plugin.update(Event::GlobalAttentionUpdate(GlobalAttention {
+            attention_disabled: true,
+            ..snapshot
+        })));
+        assert_eq!(render(&mut plugin), "       ");
+    }
 
     #[test]
     fn set_focused_pane_cwd_only_invalidates_on_change() {

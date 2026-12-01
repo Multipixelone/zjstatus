@@ -183,6 +183,7 @@ The documentation for the widgets can be found in the [wiki](https://github.com/
 
 The following widgets are available:
 
+- [attention](#attention-inbox)
 - [command](https://github.com/dj95/zjstatus/wiki/4-%E2%80%90-Widgets#command)
 - [datetime](https://github.com/dj95/zjstatus/wiki/4-%E2%80%90-Widgets#datetime)
 - [mode](https://github.com/dj95/zjstatus/wiki/4-%E2%80%90-Widgets#mode)
@@ -191,6 +192,27 @@ The following widgets are available:
 - [session](https://github.com/dj95/zjstatus/wiki/4-%E2%80%90-Widgets#session)
 - [swap layout](https://github.com/dj95/zjstatus/wiki/4-%E2%80%90-Widgets#swap-layout)
 - [tabs](https://github.com/dj95/zjstatus/wiki/4-%E2%80%90-Widgets#tabs)
+
+### Attention inbox
+
+Add `{attention}` to `format_left`, `format_center`, or `format_right` to show
+Zellij's native Inbox count (requires Zellij 0.46). The default is `Inbox {count}`.
+For example, inside the zjstatus plugin block:
+
+```kdl
+format_right "{attention}"
+attention_format "#[fg=#f9e2af,bold]Inbox {count}"
+```
+
+The count matches the Inbox: unmuted **Needs You**, **Failed**, **Done**, and
+**Working** panes count; **Idle**, **Quiet**, and **New Output** do not. The badge
+is hidden at zero, when Zellij attention is disabled, and until the first update.
+It reflects Zellij's same-machine Inbox, including any summaries Zellij reports
+for nested SSH sessions; it does not query remote sessions directly.
+
+The badge isn't clickable and is separate from `{notifications}` and the tabs
+bell. With Zellij's default keybindings, press `Ctrl+o` then `i` to open the Inbox,
+or `Ctrl+o` then `n` to jump to the next pane that needs attention.
 
 ## 🚧 Development
 

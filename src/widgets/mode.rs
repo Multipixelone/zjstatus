@@ -145,7 +145,7 @@ impl Widget for ModeWidget {
 impl ModeWidget {
     fn get_format_by_mode(&self, mode: InputMode) -> &Vec<FormattedPart> {
         match mode {
-            InputMode::Normal => &self.normal_format,
+            InputMode::Normal | InputMode::RenameSession => &self.normal_format,
             InputMode::Locked => &self.locked_format,
             InputMode::Resize => &self.resize_format,
             InputMode::Pane => &self.pane_format,

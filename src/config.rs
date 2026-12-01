@@ -23,6 +23,7 @@ pub struct ZellijState {
     pub sessions: Vec<SessionInfo>,
     pub start_time: DateTime<Local>,
     pub incoming_notification: Option<notification::Message>,
+    pub attention_count: usize,
     pub cache_mask: u8,
     pub focused_pane_id: Option<PaneId>,
     pub focused_pane_cwd: Option<std::path::PathBuf>,
@@ -177,6 +178,25 @@ impl ModuleConfig {
         })
     }
 
+    pub fn contains_widget(&self, name: &str) -> bool {
+        self.left_parts
+            .iter()
+            .chain(&self.center_parts)
+            .chain(&self.right_parts)
+            .any(|part| part.contains_widget(name))
+    }
+
+    pub fn invalidate_widget(&mut self, name: &str) {
+        for part in self
+            .left_parts
+            .iter_mut()
+            .chain(&mut self.center_parts)
+            .chain(&mut self.right_parts)
+        {
+            part.invalidate_widget(name);
+        }
+    }
+
     pub fn handle_mouse_action(
         &mut self,
         state: ZellijState,
@@ -192,7 +212,7 @@ impl ModuleConfig {
             Mouse::RightClick(_, y) => y,
             Mouse::Hold(_, y) => y,
             Mouse::Release(_, y) => y,
-            Mouse::Hover(_, _) => return,
+            Mouse::Hover(_, _) | Mouse::DoubleClick(_, _) => return,
         };
 
         let output_left = self.left_parts.iter_mut().fold("".to_owned(), |acc, part| {
@@ -538,7 +558,81 @@ fn parts_from_config(
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::widgets::attention::AttentionWidget;
     use anstyle::{Effects, RgbColor};
+
+    #[test]
+    fn attention_requires_an_exact_widget_in_a_bar_section() {
+        let config = BTreeMap::from(
+            [
+                ("format_left", "{attention_extra}"),
+                ("format_center", "#[fg={attention}]attention"),
+                ("format_right", "{Attention}"),
+                ("attention_format", "{attention} {count}"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        assert!(!ModuleConfig::new(&config).unwrap().contains_widget("attention"));
+
+        for section in ["format_left", "format_center", "format_right"] {
+            let mut config = config.clone();
+            config.insert(section.to_owned(), "#[bold]{attention}".to_owned());
+            assert!(
+                ModuleConfig::new(&config).unwrap().contains_widget("attention"),
+                "{section} did not opt in"
+            );
+        }
+    }
+
+    #[test]
+    fn styled_attention_updates_all_placements_and_leaves_no_trace_at_zero() {
+        let mut config = BTreeMap::from(
+            [
+                ("format_left", "L{attention}{attention}"),
+                ("format_center", "#[bold]{attention}"),
+                ("format_right", "{attention}R"),
+                ("attention_format", "A#[fg=red]{count}"),
+                ("format_space", "#[bg=blue]"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        let mut module = ModuleConfig::new(&config).unwrap();
+        let widgets = BTreeMap::from([(
+            "attention".to_owned(),
+            Arc::new(AttentionWidget::new(&config)) as Arc<dyn Widget>,
+        )]);
+        let mut state = ZellijState {
+            cols: 40,
+            ..Default::default()
+        };
+
+        // Compare the raw output to a bar without any badge, including the styled spacer.
+        config.insert("format_left".to_owned(), "L".to_owned());
+        config.insert("format_right".to_owned(), "R".to_owned());
+        config.remove("format_center");
+        let hidden = ModuleConfig::new(&config)
+            .unwrap()
+            .render_bar(state.clone(), BTreeMap::new());
+        assert_eq!(module.render_bar(state.clone(), widgets.clone()), hidden);
+
+        for count in [2, 13] {
+            state.attention_count = count;
+            module.invalidate_widget("attention");
+            let output = module.render_bar(state.clone(), widgets.clone());
+            let plain = console::strip_ansi_codes(&output);
+            assert_eq!(
+                plain.split_whitespace().collect::<Vec<_>>().join(" "),
+                format!("LA{count}A{count} A{count} A{count}R")
+            );
+            let styled_count = format!("\x1b[31m{count}");
+            assert_eq!(output.matches(styled_count.as_str()).count(), 4);
+            assert!(output.contains("\x1b[1mA"));
+        }
+
+        state.attention_count = 0;
+        module.invalidate_widget("attention");
+        assert_eq!(module.render_bar(state, widgets), hidden);
+    }
 
     #[test]
     fn test_formatted_part_from_string() {

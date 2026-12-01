@@ -35,7 +35,7 @@ pub struct FormattedPart {
     pub dashed_underscore: bool,
     pub content: String,
     pub cache_mask: u8,
-    pub cached_content: String,
+    pub cached_content: Option<String>,
     pub cache: BTreeMap<String, String>,
 }
 
@@ -180,6 +180,18 @@ impl FormattedPart {
         )
     }
 
+    pub fn contains_widget(&self, name: &str) -> bool {
+        WIDGET_REGEX
+            .find_iter(&self.content)
+            .any(|token| token.as_str().trim_matches(['{', '}']) == name)
+    }
+
+    pub fn invalidate_widget(&mut self, name: &str) {
+        if self.cache.remove(name).is_some() {
+            self.cached_content = None;
+        }
+    }
+
     #[tracing::instrument(skip_all)]
     pub fn format_string_with_widgets(
         &mut self,
@@ -188,9 +200,12 @@ impl FormattedPart {
     ) -> String {
         let skip_cache = self.cache_mask & UpdateEventMask::Always as u8 != 0;
 
-        if !skip_cache && self.cache_mask & state.cache_mask == 0 && !self.cache.is_empty() {
+        if !skip_cache
+            && self.cache_mask & state.cache_mask == 0
+            && let Some(content) = &self.cached_content
+        {
             tracing::debug!(msg = "hit", typ = "format_string", format = self.content);
-            return self.cached_content.to_owned();
+            return content.to_owned();
         }
         tracing::debug!(msg = "miss", typ = "format_string", format = self.content);
 
@@ -238,8 +253,17 @@ impl FormattedPart {
             output = output.replace(match_name, &result);
         }
 
-        let res = self.format_string(&output);
-        self.cached_content.clone_from(&res);
+        // A hidden attention badge must not leave a styled but nonempty center section.
+        let res = if output.is_empty() && self.cache.contains_key("attention") {
+            output
+        } else {
+            self.format_string(&output)
+        };
+        if !self.cache.is_empty() {
+            self.cached_content
+                .get_or_insert_with(String::new)
+                .clone_from(&res);
+        }
 
         res
     }
@@ -266,7 +290,7 @@ impl Default for FormattedPart {
             dashed_underscore: false,
             content: "".to_owned(),
             cache_mask: 0,
-            cached_content: "".to_owned(),
+            cached_content: None,
             cache: BTreeMap::new(),
         }
     }
